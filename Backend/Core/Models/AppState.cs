@@ -72,6 +72,9 @@ namespace Segra.Backend.Core.Models
         [JsonPropertyName("integratedGpuVendors")]
         public List<string> IntegratedGpuVendors => GetIntegratedGpuVendors();
 
+        [JsonPropertyName("gpuAdapters")]
+        public List<GpuAdapterInfo> GpuAdapters => GetGpuAdapters();
+
         [JsonPropertyName("preRecording")]
         public PreRecording? PreRecording
         {

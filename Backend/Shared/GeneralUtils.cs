@@ -1,5 +1,7 @@
 using Serilog;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 #if WINDOWS
 using Vortice.DXCore;
@@ -257,6 +259,121 @@ namespace Segra.Backend.Shared
             return GpuVendor.Unknown;
 #endif
         }
+
+        public sealed record GpuAdapterInfo
+        {
+            public int Index { get; init; }
+            public string Name { get; init; } = string.Empty;
+            [JsonConverter(typeof(JsonStringEnumConverter))]
+            public GpuVendor Vendor { get; init; }
+            public bool IsIntegrated { get; init; }
+            public long DedicatedMemoryMb { get; init; }
+        }
+
+        private static List<GpuAdapterInfo>? _cachedGpuAdapters;
+
+        /// <summary>
+        /// Lists the graphics adapters in DXGI enumeration order. Index is the adapter number that
+        /// ffmpeg expects for -init_hw_device d3d11va=dx11:&lt;index&gt;. On a laptop this makes it
+        /// possible to pick the integrated GPU or the dedicated GPU.
+        /// </summary>
+        public static unsafe List<GpuAdapterInfo> GetGpuAdapters()
+        {
+            if (_cachedGpuAdapters != null)
+                return _cachedGpuAdapters;
+
+            var adapters = new List<GpuAdapterInfo>();
+#if WINDOWS
+            nint factory = 0;
+            try
+            {
+                Guid iid = new("770aae78-f26f-4dba-a829-253c83d1b387"); // IDXGIFactory1
+                if (CreateDXGIFactory1(in iid, out factory) >= 0 && factory != 0)
+                {
+                    nint* factoryVtbl = *(nint**)factory;
+                    byte* desc = stackalloc byte[312];
+                    for (uint index = 0; index < 32; index++)
+                    {
+                        nint adapter = 0;
+                        // IDXGIFactory1::EnumAdapters1 (vtable slot 12)
+                        if (((delegate* unmanaged<nint, uint, nint*, int>)factoryVtbl[12])(factory, index, &adapter) < 0 || adapter == 0)
+                            break;
+                        try
+                        {
+                            nint* adapterVtbl = *(nint**)adapter;
+                            // IDXGIAdapter1::GetDesc1 (vtable slot 10). Layout: Description[128], VendorId at 256,
+                            // DedicatedVideoMemory at 272, Flags at 304.
+                            if (((delegate* unmanaged<nint, byte*, int>)adapterVtbl[10])(adapter, desc) < 0)
+                                continue;
+
+                            string name = new string((char*)desc, 0, 128).TrimEnd('\0');
+                            uint vendorId = *(uint*)(desc + 256);
+                            long dedicatedMemory = *(long*)(desc + 272);
+                            uint flags = *(uint*)(desc + 304);
+                            if ((flags & 2) != 0) continue; // DXGI_ADAPTER_FLAG_SOFTWARE
+
+                            GpuVendor vendor = vendorId switch
+                            {
+                                0x10DE => GpuVendor.Nvidia,
+                                0x1002 or 0x1022 => GpuVendor.AMD,
+                                0x8086 => GpuVendor.Intel,
+                                _ => GpuVendor.Unknown
+                            };
+                            if (vendor == GpuVendor.Unknown) continue;
+
+                            bool isIntegrated = internalGpuIdentifiers.Any(id => name.Contains(id, StringComparison.OrdinalIgnoreCase));
+                            long memoryMb = Math.Max(0, dedicatedMemory) / (1024 * 1024);
+                            adapters.Add(new GpuAdapterInfo
+                            {
+                                Index = (int)index,
+                                Name = name,
+                                Vendor = vendor,
+                                IsIntegrated = isIntegrated,
+                                DedicatedMemoryMb = memoryMb
+                            });
+                            Log.Information($"GPU adapter {index}: {name} ({vendor}, {(isIntegrated ? "integrated" : "dedicated")}, {memoryMb} MiB)");
+                        }
+                        finally
+                        {
+                            ReleaseCom(adapter);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Error enumerating GPU adapters with DXGI: {ex.Message}");
+            }
+            finally
+            {
+                if (factory != 0) ReleaseCom(factory);
+            }
+#endif
+            _cachedGpuAdapters = adapters;
+            return adapters;
+        }
+
+        /// <summary>
+        /// Returns the adapters in the order clips should try them. "integrated" and "dedicated"
+        /// put that kind first; "auto" or any other value prefers the dedicated GPU. The other
+        /// adapter stays in the list, so a failed encoder can retry on it.
+        /// </summary>
+        public static List<GpuAdapterInfo> GetGpuAdaptersForPreference(string? preference)
+        {
+            bool integratedFirst = string.Equals(preference, "integrated", StringComparison.OrdinalIgnoreCase);
+            return GetGpuAdapters()
+                .OrderBy(a => integratedFirst ? (a.IsIntegrated ? 0 : 1) : (a.IsIntegrated ? 1 : 0))
+                .ThenByDescending(a => a.DedicatedMemoryMb)
+                .ToList();
+        }
+
+#if WINDOWS
+        [DllImport("dxgi.dll")]
+        private static extern int CreateDXGIFactory1(in Guid riid, out nint factory);
+
+        private static unsafe void ReleaseCom(nint unknown) =>
+            ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[2])(unknown);
+#endif
 
         private static List<string>? _cachedIntegratedGpuVendors;
 

@@ -314,6 +314,13 @@ namespace Segra.Backend.Core
                 hasChanges = true;
             }
 
+            if (settings.ClipGpuPreference != updatedSettings.ClipGpuPreference)
+            {
+                Log.Information($"ClipGpuPreference changed from '{settings.ClipGpuPreference}' to '{updatedSettings.ClipGpuPreference}'");
+                settings.ClipGpuPreference = updatedSettings.ClipGpuPreference;
+                hasChanges = true;
+            }
+
             if (!settings.CopyCompressSizesMb.SequenceEqual(updatedSettings.CopyCompressSizesMb))
             {
                 Log.Information($"CopyCompressSizesMb changed from '[{string.Join(", ", settings.CopyCompressSizesMb)}]' to '[{string.Join(", ", updatedSettings.CopyCompressSizesMb)}]'");

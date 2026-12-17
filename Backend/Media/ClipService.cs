@@ -577,6 +577,116 @@ namespace Segra.Backend.Media
             }
         }
 
+        private sealed record EncoderAttempt(string VideoCodec, string QualityArgs, string PresetArgs, string HwDeviceArgs, string? HwUploadFilter, string Label, GpuVendor? Vendor = null, int? AdapterIndex = null);
+
+        private static EncoderAttempt CpuAttempt(Settings settings)
+        {
+            string codec = settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase) ? "libx265" : "libx264";
+            return new EncoderAttempt(codec, $"-crf {settings.ClipQualityCpu}", $"-preset {settings.ClipPreset}", "", null, $"CPU ({codec})");
+        }
+
+        private static EncoderAttempt GpuAttemptForAdapter(Settings settings, GpuVendor vendor, GpuAdapterInfo? adapter)
+        {
+            bool h265 = settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase);
+            bool av1 = settings.ClipCodec.Equals("av1", StringComparison.OrdinalIgnoreCase);
+            string videoCodec;
+            string qualityArgs;
+            string presetArgs;
+            string hwDeviceArgs = "";
+
+            switch (vendor)
+            {
+                case GpuVendor.Nvidia:
+                    videoCodec = h265 ? "hevc_nvenc" : av1 ? "av1_nvenc" : "h264_nvenc";
+                    // NVENC uses -cq for quality control and specific presets
+                    qualityArgs = $"-cq {settings.ClipQualityGpu}";
+                    presetArgs = $"-preset {settings.ClipPreset}";
+                    break;
+
+                case GpuVendor.AMD:
+                    videoCodec = h265 ? "hevc_amf" : av1 ? "av1_amf" : "h264_amf";
+                    // AMF uses -rc cqp (Constant QP) rate control with -qp_i, -qp_p for quality control
+                    qualityArgs = $"-rc cqp -qp_i {settings.ClipQualityGpu} -qp_p {settings.ClipQualityGpu}";
+                    // AMF accepts only its own usage names. A CPU or NVENC preset such as "veryfast"
+                    // is rejected, so map anything else to the safe transcoding usage.
+                    presetArgs = settings.ClipPreset switch
+                    {
+                        "quality" => "-usage transcoding -quality quality",
+                        "transcoding" or "lowlatency" or "ultralowlatency" => $"-usage {settings.ClipPreset}",
+                        _ => "-usage transcoding"
+                    };
+                    if (adapter != null)
+                    {
+                        // Without a device, ffmpeg opens the first DXVA2/D3D11 adapter. On a laptop that
+                        // is often the integrated GPU, which has no AMD encoder, so CreateComponent fails
+                        // with AMF error 30 (AMF_CODEC_NOT_SUPPORTED). Deriving the AMF device from the
+                        // chosen D3D11 adapter selects the correct AMD GPU.
+                        hwDeviceArgs = $"-init_hw_device d3d11va=dx11:{adapter.Index} -init_hw_device amf=amf@dx11 -filter_hw_device amf ";
+                    }
+                    break;
+
+                case GpuVendor.Intel:
+                    videoCodec = h265 ? "hevc_qsv" : av1 ? "av1_qsv" : "h264_qsv";
+                    // QSV uses -global_quality for ICQ mode
+                    qualityArgs = $"-global_quality {settings.ClipQualityGpu}";
+                    presetArgs = $"-preset {settings.ClipPreset}";
+                    break;
+
+                default:
+                    return CpuAttempt(settings);
+            }
+
+            string label = adapter != null ? $"{adapter.Name} ({videoCodec})" : $"{vendor} ({videoCodec})";
+            return new EncoderAttempt(videoCodec, qualityArgs, presetArgs, hwDeviceArgs, null, label, vendor, adapter?.Index);
+        }
+
+        private static List<EncoderAttempt> BuildEncoderAttempts(Settings settings, bool copyVideo)
+        {
+            var attempts = new List<EncoderAttempt>();
+            if (copyVideo)
+            {
+                attempts.Add(new EncoderAttempt("copy", "", "", "", null, "stream copy"));
+                return attempts;
+            }
+
+            if (settings.ClipEncoder.Equals("gpu", StringComparison.OrdinalIgnoreCase))
+            {
+#if WINDOWS
+                foreach (GpuAdapterInfo adapter in GetGpuAdaptersForPreference(settings.ClipGpuPreference))
+                    attempts.Add(GpuAttemptForAdapter(settings, adapter.Vendor, adapter));
+
+                if (attempts.Count == 0)
+                {
+                    // DXGI gave no adapters, so keep the old vendor-only behavior.
+                    GpuVendor vendor = DetectGpuVendor();
+                    if (vendor != GpuVendor.Unknown)
+                        attempts.Add(GpuAttemptForAdapter(settings, vendor, null));
+                }
+#else
+                // Our Linux ffmpeg only ships VAAPI hardware encoders, regardless of GPU vendor.
+                string? vaapiNode = FindVaapiRenderNode();
+                if (vaapiNode != null)
+                {
+                    string codec = settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase)
+                        ? "hevc_vaapi"
+                        : settings.ClipCodec.Equals("av1", StringComparison.OrdinalIgnoreCase)
+                            ? "av1_vaapi" // only on devices with an AV1 encode block
+                            : "h264_vaapi";
+                    // CQP is VAAPI's constant-quality mode; it has no -preset.
+                    attempts.Add(new EncoderAttempt(codec, $"-rc_mode CQP -qp {settings.ClipQualityGpu}", "", $"-vaapi_device {vaapiNode} ", "format=nv12,hwupload", $"VAAPI ({codec})"));
+                }
+                else
+                {
+                    Log.Warning("No VAAPI-capable render node found; falling back to CPU encoding for this clip");
+                }
+#endif
+            }
+
+            // CPU is always the last fallback, so a failed GPU encoder still makes the clip.
+            attempts.Add(CpuAttempt(settings));
+            return attempts;
+        }
+
         private static double? FindKeyframeAtOrBefore(double[]? keyframes, double time)
         {
             if (keyframes == null) return null;
@@ -609,122 +719,14 @@ namespace Segra.Backend.Media
             double duration = endTime - startTime;
             var settings = Settings.Instance;
 
-            string videoCodec;
-            string qualityArgs;
-            string presetArgs;
-            // VAAPI needs the device named before the input and frames uploaded to it; empty otherwise.
-            string hwDeviceArgs = "";
-            string? hwUploadFilter = null;
-            if (copyVideo)
-            {
-                videoCodec = "copy";
-                qualityArgs = "";
-                presetArgs = "";
-            }
-            else if (settings.ClipEncoder.Equals("gpu", StringComparison.OrdinalIgnoreCase))
-            {
-#if !WINDOWS
-                // Our Linux ffmpeg only ships VAAPI hardware encoders, regardless of GPU vendor.
-                string? vaapiNode = FindVaapiRenderNode();
-                if (vaapiNode != null)
-                {
-                    if (settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase))
-                        videoCodec = "hevc_vaapi";
-                    else if (settings.ClipCodec.Equals("av1", StringComparison.OrdinalIgnoreCase))
-                        videoCodec = "av1_vaapi";   // only on devices with an AV1 encode block
-                    else
-                        videoCodec = "h264_vaapi";
-
-                    // CQP is VAAPI's constant-quality mode; it has no -preset.
-                    qualityArgs = $"-rc_mode CQP -qp {settings.ClipQualityGpu}";
-                    presetArgs = "";
-                    hwDeviceArgs = $"-vaapi_device {vaapiNode} ";
-                    hwUploadFilter = "format=nv12,hwupload";
-                }
-                else
-                {
-                    Log.Warning("No VAAPI-capable render node found; falling back to CPU encoding for this clip");
-                    videoCodec = settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase)
-                        ? "libx265"
-                        : "libx264";
-                    qualityArgs = $"-crf {settings.ClipQualityCpu}";
-                    presetArgs = $"-preset {settings.ClipPreset}";
-                }
-#else
-                // GPU encoder uses hardware-accelerated codecs based on GPU vendor
-                GpuVendor gpuVendor = DetectGpuVendor();
-
-                switch (gpuVendor)
-                {
-                    case GpuVendor.Nvidia:
-                        if (settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase))
-                            videoCodec = "hevc_nvenc";
-                        else if (settings.ClipCodec.Equals("av1", StringComparison.OrdinalIgnoreCase))
-                            videoCodec = "av1_nvenc";
-                        else
-                            videoCodec = "h264_nvenc";
-
-                        // NVENC uses -cq for quality control and specific presets
-                        qualityArgs = $"-cq {settings.ClipQualityGpu}";
-                        presetArgs = $"-preset {settings.ClipPreset}";
-                        break;
-
-                    case GpuVendor.AMD:
-                        if (settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase))
-                            videoCodec = "hevc_amf";
-                        else if (settings.ClipCodec.Equals("av1", StringComparison.OrdinalIgnoreCase))
-                            videoCodec = "av1_amf";
-                        else
-                            videoCodec = "h264_amf";
-
-                        // AMF uses -rc cqp (Constant QP) rate control with -qp_i, -qp_p for quality control
-                        qualityArgs = $"-rc cqp -qp_i {settings.ClipQualityGpu} -qp_p {settings.ClipQualityGpu}";
-                        // "quality" is an AMF quality preset, not a usage mode
-                        presetArgs = settings.ClipPreset == "quality"
-                            ? "-usage transcoding -quality quality"
-                            : $"-usage {settings.ClipPreset}";
-                        break;
-
-                    case GpuVendor.Intel:
-                        if (settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase))
-                            videoCodec = "hevc_qsv";
-                        else if (settings.ClipCodec.Equals("av1", StringComparison.OrdinalIgnoreCase))
-                            videoCodec = "av1_qsv";
-                        else
-                            videoCodec = "h264_qsv";
-
-                        // QSV uses -global_quality for ICQ mode
-                        qualityArgs = $"-global_quality {settings.ClipQualityGpu}";
-                        presetArgs = $"-preset {settings.ClipPreset}";
-                        break;
-
-                    default:
-                        // Fall back to CPU encoding if GPU vendor is unknown
-                        Log.Warning("Unknown GPU vendor detected, falling back to CPU encoding");
-                        if (settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase))
-                            videoCodec = "libx265";
-                        else
-                            videoCodec = "libx264";
-
-                        // CPU codecs use -crf and standard presets
-                        qualityArgs = $"-crf {settings.ClipQualityCpu}";
-                        presetArgs = $"-preset {settings.ClipPreset}";
-                        break;
-                }
-#endif
-            }
-            else
-            {
-                // CPU encoder uses software codecs
-                if (settings.ClipCodec.Equals("h265", StringComparison.OrdinalIgnoreCase))
-                    videoCodec = "libx265";
-                else
-                    videoCodec = "libx264";
-
-                // CPU codecs use -crf and standard presets
-                qualityArgs = $"-crf {settings.ClipQualityCpu}";
-                presetArgs = $"-preset {settings.ClipPreset}";
-            }
+            // The chosen encoder first, other adapters next, and CPU last.
+            var encoderAttempts = BuildEncoderAttempts(settings, copyVideo);
+            string videoCodec = encoderAttempts[0].VideoCodec;
+            string qualityArgs = encoderAttempts[0].QualityArgs;
+            string presetArgs = encoderAttempts[0].PresetArgs;
+            string hwDeviceArgs = encoderAttempts[0].HwDeviceArgs;
+            string? hwUploadFilter = encoderAttempts[0].HwUploadFilter;
+            Log.Information($"Clip encoder order: {string.Join(" -> ", encoderAttempts.Select(a => a.Label))}");
 
             string fpsArg = settings.ClipFps > 0 && !copyVideo ? $"-r {settings.ClipFps}" : "";
 
@@ -972,13 +974,18 @@ namespace Segra.Backend.Media
             // mismatched samples at the wrong rate (the reported "shrunken audio").
             // Clips joined from different videos can differ the same way, and in channel count.
             string audioRateArg = normalizeAudio ? "-ar 48000 -ac 2 " : targetAudioLayout != null ? "-ar 48000 " : "";
-            string videoFilterChain = string.Join(",", new[] { videoFilter, hwUploadFilter }.Where(f => !string.IsNullOrEmpty(f)));
+            string BuildVideoFilterChain(EncoderAttempt attempt) => string.Join(",", new[] { videoFilter, attempt.HwUploadFilter }.Where(f => !string.IsNullOrEmpty(f)));
+            string videoFilterChain = BuildVideoFilterChain(encoderAttempts[0]);
             string videoFilterArgs = videoFilterChain.Length > 0 ? $"-vf \"{videoFilterChain}\" " : "";
 
             // The webcam is drawn into the video graph, so the video moves from -vf into -filter_complex
+            string baseFilterArgsBeforeWebcam = filterArgs;
+            string baseMapArgsBeforeWebcam = mapArgs;
+            string? webcamOverlayGraph = null;
             string webcamInputArgs = "";
             if (webcam != null && !copyVideo && await BuildWebcamOverlay(webcam, inputFilePath, startTime, duration, 1 + extraInputCount) is { } overlay)
             {
+                webcamOverlayGraph = overlay.Graph;
                 webcamInputArgs = overlay.InputArgs;
                 string videoGraph = overlay.Graph + (videoFilterChain.Length > 0 ? $",{videoFilterChain}" : "") + "[vout]";
                 filterArgs = filterArgs.Length > 0
@@ -989,7 +996,37 @@ namespace Segra.Backend.Media
                     : "-map \"[vout]\" -map 0:a:0? ";
                 videoFilterArgs = "";
             }
-            string hwDecodeArgs = copyVideo ? "" : await BuildHwDecodeArgs(inputFilePath);
+
+            // Switches the closure variables to another attempt when an encoder fails.
+            void ApplyAttempt(EncoderAttempt attempt)
+            {
+                videoCodec = attempt.VideoCodec;
+                qualityArgs = attempt.QualityArgs;
+                presetArgs = attempt.PresetArgs;
+                hwDeviceArgs = attempt.HwDeviceArgs;
+                hwUploadFilter = attempt.HwUploadFilter;
+
+                string chain = BuildVideoFilterChain(attempt);
+                if (webcamOverlayGraph != null)
+                {
+                    string graph = webcamOverlayGraph + (chain.Length > 0 ? $",{chain}" : "") + "[vout]";
+                    filterArgs = baseFilterArgsBeforeWebcam.Length > 0
+                        ? baseFilterArgsBeforeWebcam.Replace("-filter_complex \"", $"-filter_complex \"{graph};")
+                        : $"-filter_complex \"{graph}\" ";
+                    mapArgs = baseMapArgsBeforeWebcam.Length > 0
+                        ? baseMapArgsBeforeWebcam.Replace("-map 0:v:0", "-map \"[vout]\"")
+                        : "-map \"[vout]\" -map 0:a:0? ";
+                    videoFilterArgs = "";
+                }
+                else
+                {
+                    videoFilterArgs = chain.Length > 0 ? $"-vf \"{chain}\" " : "";
+                }
+            }
+
+            async Task<string> DecodeArgsFor(EncoderAttempt attempt) =>
+                copyVideo ? "" : await BuildHwDecodeArgs(inputFilePath, attempt.Vendor, attempt.AdapterIndex);
+            string hwDecodeArgs = await DecodeArgsFor(encoderAttempts[0]);
             // A temp clip that gets joined needs no index at the front, the joined file gets one
             string initialIndexArgs = isFinalOutput
                 ? ReservedIndexArgs(duration, targetAudioLayout?.Count ?? audioTrackNames?.Count ?? 1)
@@ -1023,15 +1060,40 @@ namespace Segra.Backend.Media
 
             try
             {
-                try
+                FFmpegException? lastEncoderError = null;
+                for (int i = 0; i < encoderAttempts.Count; i++)
                 {
-                    await Run(hwDecodeArgs);
+                    EncoderAttempt attempt = encoderAttempts[i];
+                    if (i > 0)
+                    {
+                        Log.Warning($"[Clip {clipId}] Encoder '{encoderAttempts[i - 1].Label}' failed, trying '{attempt.Label}'");
+                        ApplyAttempt(attempt);
+                        hwDecodeArgs = await DecodeArgsFor(attempt);
+                        Log.Information($"[Clip {clipId}] FFmpeg arguments: {BuildArguments(hwDecodeArgs, initialIndexArgs)}");
+                    }
+
+                    try
+                    {
+                        try
+                        {
+                            await Run(hwDecodeArgs);
+                        }
+                        catch (FFmpegException) when (hwDecodeArgs.Length > 0 && !IsClipCancelled(clipId))
+                        {
+                            Log.Warning($"[Clip {clipId}] Hardware-accelerated decode failed, retrying with software decode");
+                            await Run("");
+                        }
+                        lastEncoderError = null;
+                        break;
+                    }
+                    catch (FFmpegException ex) when (!IsClipCancelled(clipId) && i + 1 < encoderAttempts.Count)
+                    {
+                        lastEncoderError = ex;
+                    }
                 }
-                catch (FFmpegException) when (hwDecodeArgs.Length > 0 && !IsClipCancelled(clipId))
-                {
-                    Log.Warning($"[Clip {clipId}] Hardware-accelerated decode failed, retrying with software decode");
-                    await Run("");
-                }
+
+                if (lastEncoderError != null)
+                    throw lastEncoderError;
             }
             finally
             {
@@ -1074,16 +1136,19 @@ namespace Segra.Backend.Media
 
         // dav1d ignores -hwaccel, so AV1 sources need ffmpeg's hwaccel-only native decoder forced.
         // If the GPU can't decode AV1 this fails hard; the caller retries with software decode.
-        private static async Task<string> BuildHwDecodeArgs(string inputFilePath)
+        private static async Task<string> BuildHwDecodeArgs(string inputFilePath, GpuVendor? vendor = null, int? adapterIndex = null)
         {
 #if WINDOWS
             string? sourceCodec = await FFmpegService.DetectVideoCodec(inputFilePath);
             if (string.Equals(sourceCodec, "av1", StringComparison.OrdinalIgnoreCase))
             {
-                return DetectGpuVendor() switch
+                GpuVendor gpuVendor = vendor ?? DetectGpuVendor();
+                return gpuVendor switch
                 {
                     GpuVendor.Nvidia => "-hwaccel cuda -c:v av1 ",
-                    GpuVendor.AMD or GpuVendor.Intel => "-hwaccel d3d11va -c:v av1 ",
+                    GpuVendor.AMD or GpuVendor.Intel => adapterIndex.HasValue
+                        ? $"-hwaccel d3d11va -hwaccel_device {adapterIndex.Value} -c:v av1 "
+                        : "-hwaccel d3d11va -c:v av1 ",
                     _ => "",
                 };
             }

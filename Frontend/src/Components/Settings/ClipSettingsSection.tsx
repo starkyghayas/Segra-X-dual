@@ -4,6 +4,7 @@ import {
   Settings as SettingsType,
   GpuVendor,
   ClipFPS,
+  ClipGpuPreference,
   ClipPreset,
   ClipQualityPreset,
 } from '../../Models/types';
@@ -43,6 +44,17 @@ export default function ClipSettingsSection({
   updateSettings,
 }: ClipSettingsSectionProps) {
   const appState = useAppState();
+  const gpuAdapters = appState.gpuAdapters ?? [];
+  const selectedAdapter = (() => {
+    const usable = gpuAdapters.filter((a) => a.vendor !== GpuVendor.Unknown);
+    const preferIntegrated = settings.clipGpuPreference === 'integrated';
+    const preferred = usable.find((a) => (preferIntegrated ? a.isIntegrated : !a.isIntegrated));
+    return preferred ?? usable[0];
+  })();
+  // The preset and quality names depend on the vendor of the GPU that clip encoding will use.
+  const gpuVendor = selectedAdapter?.vendor ?? appState.gpuVendor;
+  const hasIntegratedGpu = gpuAdapters.some((a) => a.isIntegrated);
+  const hasDedicatedGpu = gpuAdapters.some((a) => !a.isIntegrated);
   // Helper function to get available presets based on encoder settings
   const getAvailablePresets = (
     encoder: string,
@@ -189,7 +201,7 @@ export default function ClipSettingsSection({
                 <DropdownSelect
                   items={[
                     { value: 'cpu', label: 'CPU' },
-                    ...(appState.gpuVendor !== GpuVendor.Unknown
+                    ...(gpuVendor !== GpuVendor.Unknown
                       ? [{ value: 'gpu', label: 'GPU' }]
                       : []),
                   ]}
@@ -206,7 +218,7 @@ export default function ClipSettingsSection({
                       }
                     } else if (val === 'gpu' && settings.clipEncoder !== 'gpu') {
                       // Set default preset based on GPU vendor
-                      switch (appState.gpuVendor) {
+                      switch (gpuVendor) {
                         case GpuVendor.AMD:
                           newSettings.clipPreset = 'transcoding' as ClipPreset;
                           break;
@@ -223,6 +235,33 @@ export default function ClipSettingsSection({
                   }}
                 />
               </div>
+
+              {/* GPU picker: choose the integrated or the dedicated GPU on laptops with two GPUs */}
+              {settings.clipEncoder === 'gpu' && gpuAdapters.length > 0 && (
+                <div
+                  className={`form-control ${videoDisabledClass}`}
+                  aria-disabled={settings.clipStreamCopy}
+                >
+                  <label className="label">
+                    <span className="label-text text-base-content">GPU</span>
+                  </label>
+                  <DropdownSelect
+                    items={[
+                      { value: 'auto', label: 'Auto (Recommended)' },
+                      ...(hasDedicatedGpu
+                        ? [{ value: 'dedicated', label: 'Dedicated GPU' }]
+                        : []),
+                      ...(hasIntegratedGpu
+                        ? [{ value: 'integrated', label: 'Integrated GPU' }]
+                        : []),
+                    ]}
+                    value={settings.clipGpuPreference}
+                    onChange={(val) =>
+                      updateSettings({ clipGpuPreference: val as ClipGpuPreference })
+                    }
+                  />
+                </div>
+              )}
 
               {/* Quality Control - Different for CPU vs GPU */}
               {settings.clipEncoder === 'cpu' ? (
@@ -261,19 +300,19 @@ export default function ClipSettingsSection({
                   <label className="label">
                     <span className="label-text text-base-content">Quality</span>
                     <span className="text-xs opacity-60">
-                      {appState.gpuVendor === GpuVendor.AMD
+                      {gpuVendor === GpuVendor.AMD
                         ? 'QP'
-                        : appState.gpuVendor === GpuVendor.Intel
+                        : gpuVendor === GpuVendor.Intel
                           ? 'ICQ'
                           : 'CQ'}
                     </span>
                   </label>
                   <DropdownSelect
                     items={
-                      appState.gpuVendor === GpuVendor.Nvidia ||
-                      appState.gpuVendor === GpuVendor.AMD
+                      gpuVendor === GpuVendor.Nvidia ||
+                      gpuVendor === GpuVendor.AMD
                         ? GPU_QUALITY_OPTIONS
-                        : appState.gpuVendor === GpuVendor.Intel
+                        : gpuVendor === GpuVendor.Intel
                           ? INTEL_GPU_QUALITY_OPTIONS
                           : DEFAULT_GPU_QUALITY_OPTIONS
                     }
@@ -306,7 +345,7 @@ export default function ClipSettingsSection({
                     const updates: Partial<SettingsType> = { clipCodec: newCodec };
 
                     // Auto-adjust preset when switching to/from AV1 on NVIDIA
-                    if (appState.gpuVendor === GpuVendor.Nvidia) {
+                    if (gpuVendor === GpuVendor.Nvidia) {
                       if (
                         newCodec === 'av1' &&
                         !['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'].includes(settings.clipPreset)
@@ -362,7 +401,7 @@ export default function ClipSettingsSection({
                   items={getAvailablePresets(
                     settings.clipEncoder,
                     settings.clipCodec,
-                    appState.gpuVendor,
+                    gpuVendor,
                   )}
                   value={settings.clipPreset}
                   onChange={(val) => updateSettings({ clipPreset: val as ClipPreset })}

@@ -89,6 +89,7 @@ namespace Segra.Backend.Core.Models
         private bool _clipClearSegmentsAfterCreatingClip = false;
         private bool _clipShowInBrowserAfterUpload = false;
         private string _clipEncoder = "cpu";
+        private string _clipGpuPreference = "auto"; // "auto", "dedicated" or "integrated"
         private int _clipQualityCpu = 23; // CPU CRF: 17 (High) to 28 (Low)
         private int _clipQualityGpu = 23; // GPU (CQ/QP/ICQ): 0-1 (High) to 51 (Low)
         private string _clipCodec = "h264";
@@ -735,6 +736,19 @@ namespace Segra.Backend.Core.Models
                 if (_clipEncoder != value)
                 {
                     _clipEncoder = value;
+                }
+            }
+        }
+
+        [JsonPropertyName("clipGpuPreference")]
+        public string ClipGpuPreference
+        {
+            get => _clipGpuPreference;
+            set
+            {
+                if (_clipGpuPreference != value)
+                {
+                    _clipGpuPreference = value;
                 }
             }
         }

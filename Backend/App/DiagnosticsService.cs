@@ -351,6 +351,10 @@ namespace Segra.Backend.App
             lines.Add($"Recording mode: {s.RecordingMode}");
             lines.Add($"Replay buffer: duration={s.ReplayBufferDuration}s, maxSize={s.ReplayBufferMaxSize}MB, alwaysOn={s.AlwaysOnReplayBuffer} (active={AppState.Instance.AlwaysOnBufferActive})");
             lines.Add($"GPU vendor: {AppState.Instance.GpuVendor}");
+            lines.Add($"Clip GPU preference: {s.ClipGpuPreference}");
+            lines.Add($"GPU adapters ({AppState.Instance.GpuAdapters.Count}):");
+            foreach (var adapter in AppState.Instance.GpuAdapters)
+                lines.Add($"  - [{adapter.Index}] {adapter.Name} (vendor={adapter.Vendor}, integrated={adapter.IsIntegrated}, VRAM={adapter.DedicatedMemoryMb}MB)");
 #if WINDOWS
             lines.Add($"NVENC capabilities: {NvencCapsService.GetCapsSummaryOrNull() ?? "<none>"}");
 #endif

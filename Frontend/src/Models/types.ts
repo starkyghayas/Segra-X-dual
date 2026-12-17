@@ -75,9 +75,18 @@ export interface HotkeyBrokerStatus {
   actionRequired: boolean;
 }
 
+export interface GpuAdapterInfo {
+  index: number;
+  name: string;
+  vendor: GpuVendor;
+  isIntegrated: boolean;
+  dedicatedMemoryMb: number;
+}
+
 export interface State {
   gpuVendor: GpuVendor;
   integratedGpuVendors: GpuVendor[];
+  gpuAdapters: GpuAdapterInfo[];
   preRecording?: PreRecording;
   recording?: Recording;
   alwaysOnBufferActive: boolean;
@@ -284,6 +293,7 @@ export interface GameIntegrations {
 }
 
 export type ClipEncoder = 'gpu' | 'cpu';
+export type ClipGpuPreference = 'auto' | 'dedicated' | 'integrated';
 export type ClipCodec = 'h264' | 'h265' | 'av1';
 export type ClipFPS = 0 | 24 | 30 | 60 | 120 | 144;
 export type ClipAudioQuality = '96k' | '128k' | '192k' | '256k' | '320k';
@@ -396,6 +406,7 @@ export interface Settings {
   clipClearSegmentsAfterCreatingClip: boolean;
   clipShowInBrowserAfterUpload: boolean; // Open browser after upload
   clipEncoder: ClipEncoder;
+  clipGpuPreference: ClipGpuPreference; // Which GPU the clip encoder uses on laptops with two GPUs
   clipQualityCpu: number; // CPU CRF: 17 (High) to 28 (Low)
   clipQualityGpu: number; // GPU (CQ/QP/ICQ): 0-1 (High) to 51 (Low)
   clipCodec: ClipCodec;
@@ -440,6 +451,7 @@ export interface Settings {
 export const initialState: State = {
   gpuVendor: GpuVendor.Unknown,
   integratedGpuVendors: [],
+  gpuAdapters: [],
   recording: undefined,
   alwaysOnBufferActive: false,
   isFinishingRecording: false,
@@ -511,6 +523,7 @@ export const initialSettings: Settings = {
   clipClearSegmentsAfterCreatingClip: false,
   clipShowInBrowserAfterUpload: false,
   clipEncoder: 'cpu',
+  clipGpuPreference: 'auto',
   clipQualityCpu: 23,
   clipQualityGpu: 23,
   clipCodec: 'h264',
