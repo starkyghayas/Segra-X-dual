@@ -1,0 +1,100 @@
+name: Build Windows Setup
+
+# Builds the Windows installer (Segra-win-Setup.exe) in GitHub Actions without code signing.
+# Use this to test a build when SignPath secrets are not set up.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Installer version (for example 2.0.3)'
+        required: true
+        default: '2.0.3'
+        type: string
+
+jobs:
+  build_setup:
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Validate version
+        shell: pwsh
+        run: |
+          $v = '${{ github.event.inputs.version }}'
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 2.0.3 (got '$v')" }
+          Write-Host "Building version $v"
+
+      - name: Build frontend; restore backend and install vpk in parallel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $vpkJob = Start-Job {
+            dotnet tool install -g vpk --version 1.2.161
+            if ($LASTEXITCODE -ne 0) { throw "vpk install exited $LASTEXITCODE" }
+          }
+          $restoreJob = Start-Job -ArgumentList $PWD.Path {
+            param($root)
+            Set-Location $root
+            dotnet restore -r win-x64
+            if ($LASTEXITCODE -ne 0) { throw "dotnet restore exited $LASTEXITCODE" }
+          }
+
+          Push-Location Frontend
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw "npm ci exited $LASTEXITCODE" }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw "npm run build exited $LASTEXITCODE" }
+          Pop-Location
+
+          # Copy the frontend build into Resources/wwwroot so dotnet publish embeds it.
+          $destination = "./Resources/wwwroot"
+          if (-Not (Test-Path -Path $destination)) { New-Item -ItemType Directory -Path $destination -Force | Out-Null }
+          Remove-Item -Path "$destination\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "./Frontend/dist/*" -Destination $destination -Recurse -Force
+
+          $ErrorActionPreference = 'Continue'
+          Write-Host "=== vpk tool install ==="
+          Receive-Job $vpkJob -Wait 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "=== dotnet restore -r win-x64 ==="
+          Receive-Job $restoreJob -Wait 2>&1 | ForEach-Object { Write-Host $_ }
+          if ($vpkJob.State -ne 'Completed') { throw "vpk install job failed (state: $($vpkJob.State))" }
+          if ($restoreJob.State -ne 'Completed') { throw "dotnet restore job failed (state: $($restoreJob.State))" }
+
+      - name: Publish the App
+        run: dotnet publish Segra.csproj -c Release -f net10.0-windows10.0.19041.0 --self-contained -r win-x64 -o publish --no-restore -p:Version=${{ github.event.inputs.version }}
+        shell: pwsh
+
+      - name: Publish hotkey broker
+        run: dotnet publish HotkeyBroker/Segra.Hotkeys/Segra.Hotkeys.csproj -c Release -f net10.0-windows10.0.19041.0 -r win-x64 -o publish --no-restore
+        shell: pwsh
+
+      - name: Package with vpk
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          vpk pack -u Segra -v ${{ github.event.inputs.version }} -p ./publish -e Segra.exe -o ./output --packTitle "Segra" --noPortable -i ./Resources/icon.ico -s ./Resources/splash.png --splashProgressColor "#fecb00" --framework webview2,vcredist143-x64
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack exited $LASTEXITCODE" }
+          Get-ChildItem ./output | Select-Object Name, Length
+
+      - name: Upload Windows Setup
+        uses: actions/upload-artifact@v7
+        with:
+          name: Segra-win-setup
+          path: ./output
+          retention-days: 7
