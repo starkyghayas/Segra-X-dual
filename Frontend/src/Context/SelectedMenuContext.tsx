@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, ReactNode, useCallback } from 'react';
 import { SETTINGS_STORAGE_KEY } from './SettingsContext';
+import { isMenuItemId } from '../Models/types';
 
 interface SelectedMenuContextValue {
   selectedMenu: string;
@@ -17,7 +18,7 @@ const readCachedDefaultMenu = (): string | null => {
     if (!raw) return null;
     const cached = JSON.parse(raw);
     const candidate = cached?.defaultMenuItem;
-    return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+    return isMenuItemId(candidate) ? candidate : null;
   } catch {
     return null;
   }

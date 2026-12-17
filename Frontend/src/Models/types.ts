@@ -332,6 +332,28 @@ export const DEFAULT_MENU_ITEMS: MenuItemPreference[] = [
   { id: 'Settings', visible: true },
 ];
 
+export const isMenuItemId = (value: unknown): value is MenuItemId =>
+  typeof value === 'string' && DEFAULT_MENU_ITEMS.some((item) => item.id === value);
+
+// Cached settings or settings from another app version can contain menu ids this build does
+// not know (for example "Live Streaming"). Drop unknown or duplicate ids and make sure every
+// known item exists, so rendering the menu never fails on a stale entry.
+export const sanitizeMenuItems = (items: unknown): MenuItemPreference[] => {
+  const input = Array.isArray(items) ? items : [];
+  const seen = new Set<MenuItemId>();
+  const result: MenuItemPreference[] = [];
+  for (const raw of input) {
+    const item = raw as Partial<MenuItemPreference> | null;
+    if (!item || !isMenuItemId(item.id) || seen.has(item.id)) continue;
+    seen.add(item.id);
+    result.push({ id: item.id, visible: item.visible !== false });
+  }
+  for (const item of DEFAULT_MENU_ITEMS) {
+    if (!seen.has(item.id)) result.push({ ...item });
+  }
+  return result;
+};
+
 const MENU_ITEM_CONTENT_TYPES: Record<MenuItemId, ContentType[]> = {
   'Full Sessions': ['Session'],
   'Replay Buffer': ['Buffer'],

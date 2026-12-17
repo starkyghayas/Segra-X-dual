@@ -14,10 +14,10 @@ import {
   Settings as SettingsIcon,
 } from 'lucide-react';
 import {
-  DEFAULT_MENU_ITEMS,
   MenuItemId,
   MenuItemPreference,
   menuItemHasContent,
+  sanitizeMenuItems,
   Settings as SettingsType,
 } from '../../Models/types';
 import { useAppState } from '../../Context/AppStateContext';
@@ -60,7 +60,7 @@ const MenuRow: React.FC<RowProps> = ({
   onToggleVisible,
   onSetDefault,
 }) => {
-  const Icon = MENU_ICONS[item.id];
+  const Icon = MENU_ICONS[item.id] ?? Play;
   const isSettings = item.id === 'Settings';
   const [visibilityCooldown, setVisibilityCooldown] = useState(false);
 
@@ -217,8 +217,7 @@ export default function MenuCustomizationSection({
   const appState = useAppState();
   const defaultItem = settings.defaultMenuItem ?? 'Full Sessions';
 
-  const sourceItems: MenuItemPreference[] =
-    settings.menuItems && settings.menuItems.length > 0 ? settings.menuItems : DEFAULT_MENU_ITEMS;
+  const sourceItems: MenuItemPreference[] = sanitizeMenuItems(settings.menuItems);
 
   const [localItems, setLocalItems] = useState<MenuItemPreference[]>(sourceItems);
   const localItemsRef = useRef(localItems);
@@ -231,9 +230,7 @@ export default function MenuCustomizationSection({
   // Pull in external setting changes (visibility toggle, etc.) unless a drag is in progress.
   useEffect(() => {
     if (isDraggingRef.current) return;
-    const next =
-      settings.menuItems && settings.menuItems.length > 0 ? settings.menuItems : DEFAULT_MENU_ITEMS;
-    setLocalItems(next);
+    setLocalItems(sanitizeMenuItems(settings.menuItems));
   }, [settings.menuItems]);
 
   const moveRow = useCallback((from: number, to: number) => {
@@ -252,8 +249,7 @@ export default function MenuCustomizationSection({
   const handleDragEnd = useCallback(() => {
     isDraggingRef.current = false;
     const latest = localItemsRef.current;
-    const current =
-      settings.menuItems && settings.menuItems.length > 0 ? settings.menuItems : DEFAULT_MENU_ITEMS;
+    const current = sanitizeMenuItems(settings.menuItems);
     if (!sameOrder(latest, current)) {
       updateSettings({ menuItems: latest });
     }

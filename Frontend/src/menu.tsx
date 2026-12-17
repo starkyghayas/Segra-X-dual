@@ -65,10 +65,12 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
   const visibleMenuItems = useMemo(() => {
     const items =
       settings.menuItems && settings.menuItems.length > 0 ? settings.menuItems : DEFAULT_MENU_ITEMS;
+    // Ignore ids this build has no icon for (e.g. from stale cached settings).
     // Force-show items that contain content so the user always has a way to reach their files.
     return items.filter(
       (item) =>
-        item.id === 'Settings' || item.visible || menuItemHasContent(item.id, appState.content),
+        item.id in MENU_ICONS &&
+        (item.id === 'Settings' || item.visible || menuItemHasContent(item.id, appState.content)),
     );
   }, [settings.menuItems, appState.content]);
 
@@ -180,6 +182,7 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
         <AnimatePresence initial={false} mode="popLayout">
           {visibleMenuItems.map(({ id }) => {
             const Icon = MENU_ICONS[id];
+            if (!Icon) return null;
             const isActive = selectedMenu === id;
 
             const buttonNode =

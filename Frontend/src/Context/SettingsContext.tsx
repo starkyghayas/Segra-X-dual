@@ -7,7 +7,7 @@ import {
   useCallback,
   useRef,
 } from 'react';
-import { Settings, initialSettings } from '../Models/types';
+import { Settings, initialSettings, isMenuItemId, sanitizeMenuItems } from '../Models/types';
 import { useWebSocketContext } from './WebSocketContext';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 
@@ -41,6 +41,10 @@ export function SettingsProvider({ children }: SettingsProviderProps) {
         ...initialSettings,
         ...cached,
         gameIntegrations: { ...initialSettings.gameIntegrations, ...cached.gameIntegrations },
+        menuItems: sanitizeMenuItems(cached.menuItems),
+        defaultMenuItem: isMenuItemId(cached.defaultMenuItem)
+          ? cached.defaultMenuItem
+          : initialSettings.defaultMenuItem,
       };
     } catch {
       return null;
@@ -63,7 +67,19 @@ export function SettingsProvider({ children }: SettingsProviderProps) {
   const updateSettings = useCallback<SettingsUpdateContextType>(
     (newSettings, fromBackend = false) => {
       setSettings((prev) => {
-        const updatedSettings: Settings = { ...prev, ...newSettings };
+        const updatedSettings: Settings = {
+          ...prev,
+          ...newSettings,
+          // Settings from the backend or another app version can carry menu ids this build
+          // does not have; normalize them so the menu can always render.
+          ...(newSettings.menuItems !== undefined
+            ? { menuItems: sanitizeMenuItems(newSettings.menuItems) }
+            : {}),
+          ...(newSettings.defaultMenuItem !== undefined &&
+          !isMenuItemId(newSettings.defaultMenuItem)
+            ? { defaultMenuItem: prev.defaultMenuItem }
+            : {}),
+        };
         saveCachedSettings(updatedSettings);
         if (!fromBackend) {
           pendingBackendUpdateRef.current = updatedSettings;
