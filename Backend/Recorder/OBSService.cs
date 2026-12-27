@@ -47,6 +47,20 @@ namespace Segra.Backend.Recorder
         public static string? InstalledOBSVersion { get; private set; } = null;
 
         private static ObsContext? _obsContext;
+        private static uint _obsAdapterIndex = 0;
+
+        // On dual-Radeon laptops the integrated adapter can reject both the game's
+        // shared textures and the dedicated GPU's AMF encoder. Choose before OBS loads modules.
+        internal static uint SelectObsAdapter(IEnumerable<GpuAdapterInfo> adapters)
+        {
+            if (!adapters.Any(a => a.Index == 0 && a.Vendor == GpuVendor.AMD && a.IsIntegrated))
+                return 0;
+
+            return adapters.Where(a => a.Vendor == GpuVendor.AMD && !a.IsIntegrated)
+                .OrderByDescending(a => a.DedicatedMemoryMb)
+                .Select(a => (uint)a.Index)
+                .FirstOrDefault();
+        }
 
         private static Scene? _mainScene;
         private static SceneItem? _gameCaptureItem;
@@ -747,6 +761,8 @@ namespace Segra.Backend.Recorder
             {
                 // Initialize OBS using ObsKit.NET fluent API
 #if WINDOWS
+                _obsAdapterIndex = SelectObsAdapter(GetGpuAdapters());
+                Log.Information("Using DXGI adapter {AdapterIndex} for OBS rendering", _obsAdapterIndex);
                 string baseDir = AppContext.BaseDirectory;
                 // OBS 33+ bundles keep each module in core/<module>/
                 bool coreLayout = Directory.Exists(Path.Combine(baseDir, "core"));
@@ -771,6 +787,7 @@ namespace Segra.Backend.Recorder
                         .ForHeadlessOperation()
 #endif
                         .WithVideo(v => v
+                            .WithAdapter(_obsAdapterIndex)
                             .Resolution(IdleCanvasWidth, IdleCanvasHeight)
                             .Fps(IdleFps))
                         .WithAudio(a => a
@@ -2099,9 +2116,8 @@ namespace Segra.Backend.Recorder
             if (monitor == null) return true;
 
             // Hybrid laptops also list the iGPU's panel under the dGPU, so compare the GPU that actually drives it.
-            // libobs always runs on adapter 0.
             long? monitorLuid = DisplayConfigService.GetDisplayAdapterLuid(monitor.DeviceId);
-            long? obsLuid = DisplayConfigService.GetDxgiAdapterLuid(0);
+            long? obsLuid = DisplayConfigService.GetDxgiAdapterLuid(_obsAdapterIndex);
             return monitorLuid == null || obsLuid == null || monitorLuid == obsLuid;
         }
 #endif
